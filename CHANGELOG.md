@@ -5,6 +5,22 @@ UTC, and numbers in parentheses are pull requests. "Repo only" lists changes to 
 not ship in the plugin. Versions 0.2.0 and 0.2.1 are tagged `ops-tasks--v0.2.0` and
 `ops-tasks--v0.2.1`. Later versions are tagged `v<version>`.
 
+## 0.9.0 (2026-12-24)
+
+### Added
+
+- Keep tasks in a nested directory with `tasks.py init --dir custom/ops`. All commands find
+  an existing `custom/ops/.ops-tasks` marker automatically. Run them from anywhere in the
+  checkout without `--root` (#30).
+
+### Changed
+
+- Task numbering uses the full operations path across branches and worktrees. Discovery
+  stops if competing markers could select the wrong folder (#30).
+- `link-env` checks both checkouts before linking environment files. `new` stops if Git
+  ignores the planned `TODO.md` or `PLAN.md`. `lint` checks whether Git ignores each
+  task's output folder (#30).
+
 ## 0.8.0 (2026-11-16)
 
 ### Changed
