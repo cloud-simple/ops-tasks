@@ -73,8 +73,24 @@ claude plugin update ops-tasks@ops-tasks
       scripts/             optional: numbered bash helpers (local or remote), each with an offline --test
 ```
 
-`<ops-dir>` is `ops/` when `ops/.ops-tasks` exists, else the first folder in the repo root, sorted by
-name, that holds `.ops-tasks`. The skill works only inside a git repo.
+`<ops-dir>` is a path from the Git root. To keep tasks under `custom/ops/tasks/`, run
+`tasks.py init --dir custom/ops`. If `custom/ops/.ops-tasks` already exists, run commands such as
+`tasks.py status` and `tasks.py lint` directly from anywhere in the checkout. Omit `--root` so
+Git can find the repository root.
+
+Commands prefer `ops/.ops-tasks`, then the first marked top-level folder in name order.
+Otherwise they use the shallowest nested marker among tracked files and untracked files
+that Git does not ignore.
+They skip symbolic links, Git metadata and other checkouts. Discovery stops if several
+nested markers tie or an untracked marker hides a tracked one. A sparse checkout can omit
+folders. If an omitted marker could win or tie, include its folder before continuing.
+A missing tracked top-level marker blocks fallback to a nested folder. A move between
+top-level folders still works when the old marker is absent and the new one is in place.
+
+`link-env` checks both markers against their own Git indexes before listing environment
+files. This prevents links into or out of a submodule whose working files Git removed.
+`new` checks whether Git ignores the planned `TODO.md` or `PLAN.md`. In a sparse checkout,
+include the whole `<ops-dir>/tasks/` folder so Git can stage new task files.
 
 ## Use
 
@@ -82,11 +98,12 @@ Ask Claude Code or Codex to start an operations task, write a plan or runbook, r
 done, add a helper, or show the status of the tasks. The skill triggers on these requests without
 being named.
 
-In a new repo, the first run is `tasks.py init`. It creates `ops/.ops-tasks` (or `NAME/.ops-tasks` with
-`--dir NAME`), installs `<ops-dir>/tasks/lib/`, and adds `/<ops-dir>/tasks/*/out/` and
-`/<ops-dir>/.env*` to `.gitignore`. It stops when the folder exists without the marker, because the
-folder may belong to the project; create the marker there yourself only if the folder is meant for
-tasks. Commit `<ops-dir>/.ops-tasks` and `<ops-dir>/tasks/lib/` afterwards.
+In a new repo, the first run is `tasks.py init`. It creates `ops/.ops-tasks` (or `PATH/.ops-tasks` with
+`--dir PATH`), installs `<ops-dir>/tasks/lib/`, and adds missing rules for `/<ops-dir>/tasks/*/out/`
+and `/<ops-dir>/.env*` to the root `.gitignore`. Parent folders may exist. If the destination
+exists without a marker, `init` stops. Create the marker there only if the folder is meant for
+tasks. If a nested `.gitignore` overrides a rule, resolve the conflict and run `init` again.
+Commit `<ops-dir>/.ops-tasks` and `<ops-dir>/tasks/lib/` afterwards.
 
 Both agents resolve `scripts/tasks.py` from the directory containing the loaded `SKILL.md` and run
 it by absolute path. The working directory stays in the user's repo so the tool finds the right
@@ -95,7 +112,7 @@ each agent's normal permissions.
 
 | Command | What it does |
 |---|---|
-| `init [--dir NAME]` | install or update `<ops-dir>/tasks/lib/` (overwrites it) |
+| `init [--dir PATH]` | install or update `<ops-dir>/tasks/lib/` (overwrites it) |
 | `new SLUG [--title TEXT]` | create the next `<ops-dir>/tasks/NN-SLUG/` from the templates |
 | `status` | list tasks with status, deadline and checkbox counts |
 | `lint [TASK ...] [--run-tests]` | check structure, links, secret patterns, helpers, `lib/`, Connections and git-ignored env files; `--run-tests` also runs the offline tests |

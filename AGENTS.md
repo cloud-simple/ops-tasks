@@ -33,7 +33,7 @@ Run all tests before each commit. They make no network calls.
 
 ```bash
 S=plugins/ops-tasks/skills/ops-tasks
-$S/scripts/tasks.py --test                        # 76 unittest cases, one PASS/FAIL line each
+$S/scripts/tasks.py --test                        # one PASS/FAIL line per unittest case
 $S/assets/lib/stubtest.py --test
 $S/assets/lib/with_timeout.sh --test
 python3 scripts/check_package.py --test           # the package checker's own tests
@@ -58,10 +58,11 @@ Outside git every subcommand stops unless `--root` is given.
 
 ## How tasks.py is organised
 
-- `Layout` (found by `find_layout` or created by `init_layout`) resolves the repo root and
-  `<ops-dir>`: the folder holding the empty marker `.ops-tasks`, `ops/` by default, else the first
-  folder in the repo root, sorted by name, that holds the marker. `init` never takes over a folder
-  that exists without the marker.
+- `Layout` keeps the Git root and the relative path to `<ops-dir>` separate. `find_ops_dir` prefers
+  a marked `ops/`, then the first marked top-level folder in name order, then the shallowest
+  nested marker visible to Git. Discovery stops on a nested tie, an omitted marker that
+  could win or tie, or an untracked marker hiding a tracked one. `init --dir custom/ops` creates
+  missing parents. An existing destination must hold the marker.
 - `cmd_init`, `cmd_new`, `cmd_status`, `cmd_link_env`, `cmd_lint` are the subcommands. `status` and `lint`
   only read.
 - `cmd_new` takes its number from `scan_tasks` under `new_lock`: the task folders on disk in every

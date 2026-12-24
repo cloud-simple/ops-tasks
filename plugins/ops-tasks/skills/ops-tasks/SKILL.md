@@ -25,11 +25,15 @@ Each operations task lives in one folder with the same three parts.
       with_timeout.sh  shared time limit for one command and every process it starts
 ```
 
-- `<ops-dir>` is the folder with the marker, `ops` by default: `ops/` if `ops/.ops-tasks` exists, else the first folder in the repo root, sorted by name, that holds `.ops-tasks`. The repo root is the git top-level folder. The paths in this skill use `<ops-dir>/`. To use another folder: `tasks.py init --dir infra`. `init` never takes over a folder that exists without the marker, because it may belong to the project. When `init` stops for that reason, ask the user: use a new folder (`init --dir <name>`), or mark the existing one. Never create the marker in an existing folder without the user's confirmation.
+- `<ops-dir>` is the path from the Git root to the folder with `.ops-tasks`. Prefer a marked `ops/`, then the first marked top-level folder in name order. Otherwise use the shallowest nested marker among tracked files and untracked files that Git does not ignore. Skip symbolic links, Git metadata and other checkouts.
+- Stop on a tie between nested markers or when an untracked marker hides a tracked one. Show the user the conflicting paths. If a sparse checkout omits a marker that could win or tie, include its folder in the checkout before continuing.
+- A missing tracked top-level marker blocks fallback to a nested folder. During a move between top-level folders, the old marker must be absent and the new marker must be a regular file. A symbolic link at the old marker or its parent blocks the move.
+- For a new nested folder, run `tasks.py init --dir custom/ops`. Use the full path the user requested. Omit `--root` so Git finds the checkout root. Once the marker exists, all commands find it automatically.
+- Parent folders may exist. If the destination exists without a marker, `init` stops because the folder may belong to the project. Ask the user whether to use a new folder (`init --dir <path>`) or mark the existing one. Never create the marker in an existing folder without the user's confirmation.
 - The env files are `<ops-dir>/.env*`, all git-ignored. Each helper's Connections entry names the one it loads. In a worktree they are links to the main checkout's files (see Worktrees).
 
 - `NN` is two digits: one above every number the scan in Task numbers finds. `slug` is lowercase words joined by hyphens.
-- Create each task with `tasks.py new <slug> --title "<Title>"`, not by hand. Commands: see Workflow.
+- Create each task with `tasks.py new <slug> --title "<Title>"`. If Git ignores the planned `TODO.md` or `PLAN.md`, resolve the ignore rule before retrying. In a sparse checkout, include `<ops-dir>/tasks/` so Git can stage the new files.
 - Resolve `scripts/tasks.py` from the directory containing this loaded `SKILL.md`. Run it directly by its absolute path. Quote the path in shell commands. Keep the working directory in the user's repo so it finds the right git root. In command examples, `tasks.py` means that absolute path; it is not a command on `PATH`. Never save the installed skill path in repo files: it changes with every plugin version.
 - Write in the style that the user's and the repo's instructions set, such as `CLAUDE.md` and `AGENTS.md`.
 
@@ -210,14 +214,14 @@ It holds a lock while it scans and creates the folder, so two `new` runs in one 
 
 `new` refuses a slug that a task folder on disk uses. A slug that only a branch uses is allowed, and the new task gets its own number. To continue a task that exists on a branch, work on that branch; never create the task again.
 
-`new` stops when a place cannot be read: a repo that git cannot read (for example a broken config), a failing git call, an unreadable tree or folder, a broken symbolic link on the way to a `tasks` folder, or a worktree folder that is not that worktree (for example the empty mount point of a disk that is not mounted). For a worktree whose folder is missing:
+`new` stops if Git fails, a tree or folder is unreadable, a symbolic link or another checkout lies on the path to `tasks/`, or the worktree folder belongs to a different checkout. It also stops at the empty mount point of an unmounted disk. For a worktree whose folder is missing:
 
 - **Locked:** `new` stops, because the disk may only be unmounted. Lock every worktree on a removable or network disk: `git worktree lock --reason "<disk>" <path>`. Unlock it with `git worktree unlock <path>` before you remove it.
 - **Not locked:** `new` warns and scans only the worktree's last commit, so the numbers and slugs of its uncommitted tasks can be reused. Reconnect the disk if the worktree is still needed. Run `git worktree prune` only after confirming that the worktree is gone for good.
 
 In a git repo, `new`, `link-env`, `lint` and `status --all-worktrees` need Git 2.36 or later and stop with an error on an older Git. In a partial clone (a clone with a promisor remote), `new` needs Git 2.45 or later, because older Git fetches missing objects while it reads them.
 
-`new` reads only the current `<ops-dir>` name. To move `<ops-dir>`:
+`new` scans the same repository-relative `<ops-dir>` path in every worktree and branch. To move `<ops-dir>`:
 
 1. Merge every open task branch first, or rebase it onto the commit that moves `<ops-dir>`.
 2. Before the next `new`, check that every active task folder is under the new path, in its branch or worktree. Include uncommitted task folders in worktrees, because a rebase does not move them. Move their `out/` evidence with them.
@@ -256,7 +260,8 @@ A new worktree has no `<ops-dir>/.env*` files, because git does not copy ignored
 - Create and change env files in the main checkout only. A file created in a worktree stays there and is deleted with the worktree.
 - After the main checkout gets a new env file, run `tasks.py link-env` again in each worktree that needs it.
 - A link shares one writable file. A write through the link changes the main checkout's file, and a credential rotation there reaches every worktree at once. A worktree is not a credential boundary, so helpers keep their exact target checks.
-- `link-env` never replaces an existing file or link, and never reads an env file. It stops in the main checkout and outside git, when the main checkout is missing or bare, and when git tracks or does not ignore an env file name, or cannot tell. The main checkout's own `<ops-dir>` holds the sources, even when its name differs from the worktree's. For a missing ignore rule, run `tasks.py init` as its own change.
+- `link-env` checks each marker against its checkout's Git index before listing env files. It stops if either marker lies inside a submodule or Git ignores it. The main checkout's own `<ops-dir>` holds the sources, even when its path differs from the worktree's.
+- `link-env` never replaces an existing file or link, and never reads an env file. It stops in the main checkout and outside Git, when the main checkout is missing or bare, and when Git tracks or does not ignore an env file name, or cannot tell. For a missing ignore rule, run `tasks.py init` as its own change.
 - In a linked worktree, `lint` warns about each env file name that is not a link to a usable file of the main checkout, and names the fix. A link must point to the main checkout's entry itself: a link straight to the file that entry points to would miss a later change of that entry.
 
 ### Continue after a merge
@@ -282,7 +287,7 @@ Unlock a locked worktree with `git worktree unlock "$wt"` before you remove it. 
 
 ## Workflow
 
-0. **First use in a repo, and after each change to `assets/lib/`:** `tasks.py init` (overwrites `<ops-dir>/tasks/lib/`, lists what changed, adds `/<ops-dir>/tasks/*/out/` and `/<ops-dir>/.env*` to `.gitignore` when missing), `tasks.py lint --run-tests`, then commit `<ops-dir>/.ops-tasks` and `<ops-dir>/tasks/lib/`. Without a marker, `init` creates `ops/.ops-tasks` at the git top level; outside git it stops with an error. When the default connection needs an env file, the user creates `<ops-dir>/.env` with its settings and credentials.
+0. **First use in a repo, and after each change to `assets/lib/`:** Run `tasks.py init`. It overwrites `<ops-dir>/tasks/lib/`, lists changes and adds missing rules for `/<ops-dir>/tasks/*/out/` and `/<ops-dir>/.env*` to the root `.gitignore`. If a nested ignore rule overrides one, resolve the conflict and run `init` again. Run `tasks.py lint --run-tests`, then commit `<ops-dir>/.ops-tasks` and `<ops-dir>/tasks/lib/`. Without a marker, `init` defaults to `ops/.ops-tasks` at the Git root. Outside Git it stops with an error. When the default connection needs an env file, the user creates `<ops-dir>/.env` with its settings and credentials.
 1. **New task:** `tasks.py new <slug>`. Fill in TODO.md: the problem and the ideas. Status `open`.
    - Problem, impact, deadline, owners and constraints come from the user; ask when any of them is unclear, do not guess.
    - Ideas come from your knowledge and from documentation, each with its trade-off and, where possible, a link. The user marks an idea **Chosen** or **Rejected**; until then it stays **Open**.
@@ -299,7 +304,7 @@ Commands:
 
 ```bash
 tasks.py init                 # install or update <ops-dir>/tasks/lib/ (overwrites it)
-tasks.py init --dir infra     # first init with infra/ as <ops-dir> instead of default ops/
+tasks.py init --dir custom/ops  # first init with a nested operations directory
 tasks.py status               # status, deadline, run count, checkbox counts
 tasks.py status --all-worktrees  # the same for every worktree of the clone
 tasks.py link-env             # in a linked worktree: link the main checkout's env files

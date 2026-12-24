@@ -2,7 +2,7 @@
 """Create, list and check operations task folders: <ops-dir>/tasks/NN-slug/{TODO.md, PLAN.md, scripts/}.
 
 Purpose: keep every task folder in the same shape.
-Usage:   tasks.py [--root DIR] init [--dir NAME]         install or update <ops-dir>/tasks/lib/ from the skill (overwrites it)
+Usage:   tasks.py [--root DIR] init [--dir PATH]         install or update <ops-dir>/tasks/lib/ from the skill (overwrites it)
          tasks.py [--root DIR] new SLUG [--title TEXT]   create <ops-dir>/tasks/NN-SLUG from templates, with
                                                          a number no task of this clone uses
          tasks.py [--root DIR] status [--all-worktrees]  list tasks with status, deadline, run count and
@@ -28,12 +28,12 @@ Task numbers (`new`):
 - Inside git, the next number is one above every number found in: the task folders on disk in every
   registered worktree of the clone, and the committed <ops-dir>/tasks of every worktree HEAD (detached
   and sparse ones included) and of every local and remote-tracking branch. It reads only the current
-  <ops-dir> name and never fetches (git runs with GIT_NO_LAZY_FETCH=1). Tags, unreachable history and
+  <ops-dir> path and never fetches (git runs with GIT_NO_LAZY_FETCH=1). Tags, unreachable history and
   unpushed branches of other clones are not scanned. Outside git, it reads the task folders of the
   --root folder only. A --root folder inside a repo that is not its top level is refused.
 - A slug that a task folder on disk in any worktree uses is refused. Branches only reserve numbers.
 - A place that cannot be read stops `new`: a repo git cannot read, a failing git call, an unreadable
-  tree or folder, a broken symbolic link on the way to a tasks folder, or a registered worktree folder
+  tree or folder, a symbolic link on the way to a tasks folder, or a registered worktree folder
   that is not that worktree (an empty mount point). A missing worktree that
   is locked stops `new` too, because its disk may not be mounted; a missing one that is not locked
   gives a warning, and only its last commit is scanned.
@@ -41,12 +41,13 @@ Task numbers (`new`):
 Where things are:
 - The repo root is the git top-level folder of the working directory, or the folder given with --root.
   Outside git, every command stops unless --root is given.
-- <ops-dir> is the folder that holds the empty marker file `.ops-tasks`, `ops` by default: `ops/` if
-  `ops/.ops-tasks` exists, else the first folder in the repo root, sorted by name, that holds `.ops-tasks`.
-  Without any marker, `init` creates `ops/.ops-tasks`, or NAME/.ops-tasks with --dir NAME; the other
-  commands stop.
+- <ops-dir> holds the empty marker file `.ops-tasks`. Prefer ops/, then the first marked top-level
+  folder in name order. Otherwise use the shallowest nested marker visible to Git. Stop on a nested
+  tie, an omitted marker that could win or tie, or an untracked marker hiding a tracked one.
+  Without a marker, `init` creates ops/.ops-tasks or PATH/.ops-tasks with --dir PATH (relative to
+  the repo root, e.g. custom/ops). The other commands stop.
 - `init` never takes over a folder that exists without the marker (it may belong to the project), and
-  `init --dir NAME` stops when the marker is in another folder: later commands would use that one.
+  `init --dir PATH` stops when the marker is in another folder: later commands would use that one.
 - The tasks are in <ops-dir>/tasks/. The env files are <ops-dir>/.env*; tasks.py only keeps them ignored
   by git, links them into linked worktrees (`link-env`) and never reads them.
 
@@ -181,6 +182,11 @@ NULL_SHA_RE = re.compile(r"^0+$")  # the HEAD of a worktree without commits
 
 # --- helpers ------------------------------------------------------------------------------------
 
+def ignore_path(path: str) -> str:
+    """Keep the folder name literal in a Git ignore pattern."""
+    return re.sub(r"([\\*?\[])", r"\\\1", path)
+
+
 class Layout:
     """The <ops-dir> of a repo: it holds the marker, tasks/ and the .env* files."""
 
@@ -192,39 +198,166 @@ class Layout:
         self.tasks = self.ops / "tasks"
         self.lib = self.tasks / "lib"
         self.env = f"{ops_dir}/.env*"
-        self.out_rule = f"/{ops_dir}/tasks/*/out/"
-        self.env_rule = f"/{self.env}"
+        self.out = f"{ops_dir}/tasks/*/out/"
+        self.out_rule = f"/{ignore_path(ops_dir)}/tasks/*/out/"
+        self.env_rule = f"/{ignore_path(ops_dir)}/.env*"
 
     def rel(self, path: Path) -> str:
         return path.relative_to(self.root).as_posix()
 
     def env_files(self) -> list:
         """The env files, symbolic links included (a broken one too): git ignores or tracks a link by its name."""
-        return sorted(p for p in self.root.glob(self.env) if p.is_file() or p.is_symlink())
+        return sorted(p for p in self.ops.glob(".env*") if p.is_file() or p.is_symlink())
+
+
+def entry_mode(path: Path) -> int:
+    """Return zero only for an absent entry. Keep links and report read errors."""
+    try:
+        return os.lstat(path).st_mode
+    except FileNotFoundError:
+        return 0
+
+
+def checkout_folders(parent: Path):
+    """Stay in this checkout, including when a linked worktree sits inside it."""
+    with os.scandir(parent) as entries:
+        for entry in entries:
+            if entry.name.lower() == ".git" or not entry.is_dir(follow_symlinks=False):
+                continue
+            folder = Path(entry.path)
+            if not entry_mode(folder / ".git"):
+                yield folder
+
+
+def marker_priority(folder: str) -> tuple:
+    """Top-level folders have a fixed order. Nested folders at the same depth tie."""
+    depth = folder.count("/")
+    return depth, folder if not depth and folder != DEFAULT_OPS_DIR else ""
+
+
+def git_markers(root: Path, *, tracked: bool, direct: str = None) -> set:
+    """Git can return success with an incomplete list if it could not read a directory."""
+    options = ["--cached"] if tracked else ["--others", "--exclude-standard"]
+    proc = run_git(["ls-files", "-t", "-z", *options, "--", f":(glob)**/{MARKER}"], cwd=root)
+    if proc.returncode or proc.stderr:
+        reason = os.fsdecode(proc.stderr).strip() or "git ls-files failed"
+        raise ScanError(f"Cannot list {MARKER} files in {root}: {reason}")
+    folders, missing = set(), set()
+    for record in filter(None, proc.stdout.split(b"\0")):
+        tag, _, name = record.partition(b" ")
+        path = Path(os.fsdecode(name))
+        if path.parent == Path("."):
+            continue
+        folder = root
+        for part in path.parent.parts:
+            folder /= part
+            mode = entry_mode(folder)
+            if not stat.S_ISDIR(mode) or entry_mode(folder / ".git"):
+                break
+        else:
+            mode = entry_mode(root / path)
+            if stat.S_ISREG(mode):
+                folders.add(path.parent.as_posix())
+                continue
+        # A move between top-level folders can leave the old marker in the index.
+        # H is an ordinary tracked entry. S marks an entry omitted by sparse checkout.
+        if mode == 0 and tag == b"H" and len(path.parts) == 2 and direct:
+            continue
+        if tracked:
+            missing.add(path.parent.as_posix())
+    if missing:
+        first = min(missing, key=marker_priority)
+        if not folders or marker_priority(first) <= min(map(marker_priority, folders)):
+            raise ScanError(f"Git tracks {first}/{MARKER}, but it is missing or unsafe in {root}. "
+                            "Check out the operations directory before continuing.")
+    return folders
+
+
+def top_level_marker(root: Path, in_repo: bool):
+    """Prefer ops/, then the first marked folder by name."""
+    for folder in sorted(root.iterdir(), key=lambda d: marker_priority(d.name)):
+        if folder.name.lower() == ".git" or not stat.S_ISDIR(entry_mode(folder)):
+            continue
+        try:
+            if stat.S_ISREG(entry_mode(folder / MARKER)) and not entry_mode(folder / ".git"):
+                return folder.name
+        except PermissionError:
+            # Git distinguishes ignored directories from ones it needs to read.
+            if not in_repo:
+                raise
+    return None
 
 
 def find_ops_dir(root: Path):
-    """ops/ if it holds the marker, else the first folder in the repo root, sorted by name, that does."""
-    if (root / DEFAULT_OPS_DIR / MARKER).is_file():
-        return DEFAULT_OPS_DIR
-    for d in sorted((p for p in root.iterdir() if p.is_dir()), key=lambda p: p.name):
-        if (d / MARKER).is_file():
-            return d.name
-    return None
+    """Check the index even for a top-level winner. A local copy can hide the shared marker."""
+    in_repo = git_toplevel(root) is not None
+    direct = top_level_marker(root, in_repo)
+    tracked = git_markers(root, tracked=True, direct=direct) if in_repo else set()
+    if direct:
+        matches = [direct]
+    elif in_repo:
+        candidates = tracked | git_markers(root, tracked=False)
+        if not candidates:
+            return None
+        depth = min(name.count("/") for name in candidates)
+        matches = sorted(name for name in candidates if name.count("/") == depth)
+    else:
+        matches = filesystem_markers(root)
+    if len(matches) > 1:
+        raise ScanError(f"Several folders in {root} hold {MARKER} at the same depth: "
+                        f"{', '.join(matches)}. Keep one marker at this level.")
+    if not matches:
+        return None
+    if tracked and matches[0] not in tracked:
+        raise ScanError(f"The untracked marker in {matches[0]} hides a tracked marker in {min(tracked)}. "
+                        "Resolve the conflicting markers before continuing.")
+    return matches[0]
+
+
+def filesystem_markers(root: Path) -> list:
+    """Outside Git, stop at the first level with a marker."""
+    parents = [root]
+    while parents:
+        folders = [folder for parent in parents for folder in checkout_folders(parent)]
+        matches = sorted(folder.relative_to(root).as_posix() for folder in folders
+                         if stat.S_ISREG(entry_mode(folder / MARKER)))
+        if matches:
+            return matches
+        parents = folders
+    return []
 
 
 def find_layout(root: Path) -> Layout:
     ops_dir = find_ops_dir(root)
     if ops_dir is None:
         raise SystemExit(f"No folder in {root} holds the marker {MARKER}. Run tasks.py init (it creates "
-                         f"{DEFAULT_OPS_DIR}/{MARKER}), or tasks.py init --dir <name>.")
+                         f"{DEFAULT_OPS_DIR}/{MARKER}), or tasks.py init --dir <path>.")
     return Layout(root, ops_dir)
+
+
+def init_path(root: Path, value: str) -> str:
+    """Check every parent before init creates folders or follows a path outside the checkout."""
+    path = Path(value)
+    if (path.is_absolute() or not path.parts or any(p.lower() in ("..", ".git") for p in path.parts)
+            or "\n" in value or "\r" in value):
+        raise SystemExit(f"Bad --dir '{value}': use a path relative to the repo root, such as custom/ops.")
+    folder = root
+    for part in path.parts:
+        folder = folder / part
+        mode = entry_mode(folder)
+        if stat.S_ISLNK(mode):
+            raise SystemExit(f"Refusing to write: {folder} is a symbolic link. Nothing was written.")
+        if mode and not stat.S_ISDIR(mode):
+            raise SystemExit(f"{folder} is not a folder. Nothing was written.")
+        if entry_mode(folder / ".git"):
+            raise SystemExit(f"{folder} is another Git checkout. Run tasks.py there instead.")
+    return path.as_posix()
 
 
 def init_layout(root: Path, ops_dir: str = None) -> Layout:
     """The layout for init: the marked folder, else a new folder ops_dir (default ops). Writes nothing."""
-    if ops_dir is not None and (not ops_dir or "/" in ops_dir or ops_dir in (".", "..", ".git")):
-        raise SystemExit(f"Bad --dir '{ops_dir}': use the name of a folder directly in the repo root.")
+    if ops_dir is not None:
+        ops_dir = init_path(root, ops_dir)
     found = find_ops_dir(root)
     if found:
         if ops_dir and ops_dir != found:
@@ -235,7 +368,7 @@ def init_layout(root: Path, ops_dir: str = None) -> Layout:
     if (root / target).exists() or (root / target).is_symlink():
         raise SystemExit(f"{target}/ exists and has no {MARKER} marker: it may belong to the project. Nothing was "
                          f"written. Ask the user which folder to use:\n"
-                         f"  a new folder:   tasks.py init --dir <name>   (creates <name>/ and its marker)\n"
+                         f"  a new folder:   tasks.py init --dir <path>   (creates <path>/ and its marker)\n"
                          f"  {target}/ itself, only if the user confirms it may hold tasks/ and .env*:\n"
                          f"                  touch {target}/{MARKER}, then tasks.py init")
     return Layout(root, target)
@@ -357,23 +490,23 @@ def is_partial_clone(root: Path) -> bool:
 
 def task_names_in(root, ops_dir: str) -> list:
     """The names in root/<ops_dir>/tasks that look like task folders, of any file type; [] when that path
-    does not exist (for example outside a sparse checkout). A broken symbolic link, a part of the path that
+    does not exist (for example outside a sparse checkout). A symbolic link, a part of the path that
     is not a folder, or a read error raises ScanError: the path may hide tasks."""
     path = Path(root)
-    for part in (ops_dir, "tasks"):
+    for part in (*Path(ops_dir).parts, "tasks"):
         path = path / part
         try:
-            os.lstat(path)
-        except FileNotFoundError:
-            return []
+            mode = entry_mode(path)
+            if not mode:
+                return []
+            if stat.S_ISLNK(mode):
+                raise ScanError(f"cannot read {path}: it is a symbolic link")
+            if not stat.S_ISDIR(mode):
+                raise ScanError(f"{path} is not a folder")
+            if entry_mode(path / ".git"):
+                raise ScanError(f"{path} is another Git checkout")
         except OSError as e:
             raise ScanError(f"cannot read {path}: {e.strerror}")
-        try:
-            mode = os.stat(path).st_mode  # follows a symbolic link; a broken one raises here
-        except OSError as e:
-            raise ScanError(f"cannot read {path}: {e.strerror}")
-        if not stat.S_ISDIR(mode):
-            raise ScanError(f"{path} is not a folder")
     try:
         with os.scandir(path) as entries:
             return sorted(e.name for e in entries if TASK_DIR_RE.match(e.name))
@@ -463,7 +596,7 @@ def committed_task_names(root: Path, ops_dir: str, commits: list) -> set:
         parts = line.split()
         if line == f"{commit}:{path} missing":
             # Either the commit has no such folder, or one of its objects is missing: ls-tree tells them apart.
-            check = run_git(["ls-tree", "-z", commit, "--", path], cwd=root)
+            check = run_git(["ls-tree", "-z", commit, "--", f"./{path}"], cwd=root)
             if check.returncode != 0 or check.stdout:
                 raise ScanError(f"cannot read {path} in commit {commit[:12]}")
         elif len(parts) == 3 and parts[1] == "tree":
@@ -488,7 +621,7 @@ def scan_tasks(lay: Layout, notes: list, common: str = None) -> tuple:
     It reads the task folders on disk in this tree. With common (the clone's common git folder) it
     also reads the task folders on disk in every registered worktree, and the committed <ops-dir>/tasks
     of every worktree HEAD and of every local and remote-tracking branch. It reads only the current
-    <ops-dir> name, never fetches, and raises ScanError when a place cannot be read."""
+    <ops-dir> path, never fetches, and raises ScanError when a place cannot be read."""
     numbers, slugs = set(), {}
 
     def add(name: str, where: str = None):
@@ -634,15 +767,11 @@ def has_rule(gitignore: Path, accepted) -> bool:
     return any(line.strip() in accepted for line in gitignore.read_text().splitlines())
 
 
-def has_out_rule(lay: Layout) -> bool:
-    return has_rule(lay.root / ".gitignore", (lay.out_rule, lay.out_rule.rstrip("/")))
-
-
 def is_ignored(lay: Layout, rel: str, rules_only: bool = False) -> bool:
     """True if git ignores rel, so wider patterns such as .env* count. A tracked file is not ignored,
     unless rules_only. Outside git: True if .gitignore has a line naming rel itself or the env pattern.
     Inside a repo, a failing `git check-ignore` stops tasks.py instead of falling back to that text check."""
-    cmd = ["check-ignore", "-q"] + (["--no-index"] if rules_only else []) + [rel]
+    cmd = ["check-ignore", "-q"] + (["--no-index"] if rules_only else []) + ["--", f"./{rel}"]
     try:
         proc = run_git(cmd, cwd=lay.root, env={"LC_ALL": "C", "LANGUAGE": ""})
     except GitMissing:
@@ -650,17 +779,32 @@ def is_ignored(lay: Layout, rel: str, rules_only: bool = False) -> bool:
             raise
         proc = None
     if proc is not None:
-        if proc.returncode in (0, 1):
+        if proc.returncode in (0, 1) and not proc.stderr:
             return proc.returncode == 0
         err = os.fsdecode(proc.stderr).strip()
         if "not a git repository" not in err or repo_evidence(lay.root):
-            raise SystemExit(f"`git check-ignore` failed for {rel}: {err or 'no output'}. Nothing was written.")
+            raise SystemExit(f"`git check-ignore` failed for {rel}: {err or 'no output'}.")
+    if rel == lay.out:
+        return has_rule(lay.root / ".gitignore", (lay.out_rule, lay.out_rule.rstrip("/")))
     return has_rule(lay.root / ".gitignore", (rel, f"/{rel}", lay.env, lay.env_rule))
 
 
-def env_rule_needed(lay: Layout) -> bool:
-    """True if the env pattern itself is not ignored: git matches the pattern text like a file name."""
-    return not is_ignored(lay, lay.env, rules_only=True)
+def missing_ignore_rules(lay: Layout) -> list:
+    """Ask Git which patterns take effect, including overrides in nested .gitignore files."""
+    return [rule for path, rule in ((lay.out, lay.out_rule), (lay.env, lay.env_rule))
+            if not is_ignored(lay, path, rules_only=True)]
+
+
+def check_task_path(lay: Layout, task_files=()):
+    """A deinitialized submodule can look like an empty directory on disk."""
+    init_path(lay.root, lay.rel(lay.lib))
+    if git_toplevel(lay.root) is None:
+        return
+    # With the index enabled, check-ignore also rejects paths inside a submodule.
+    paths = [lay.marker] + [lay.lib / name for name in LIB_FILES] + list(task_files)
+    for path in paths:
+        if is_ignored(lay, lay.rel(path)):
+            raise SystemExit(f"Git ignores {lay.rel(path)}. Check the ignore rules before continuing.")
 
 
 def env_files_not_ignored(lay: Layout) -> list:
@@ -669,11 +813,23 @@ def env_files_not_ignored(lay: Layout) -> list:
 
 def cmd_init(lay: Layout) -> list:
     """Install or update <ops-dir>/tasks/lib/ from the skill. Always overwrites. Returns the notice lines."""
-    root, lib, gi = lay.root, lay.lib, lay.root / ".gitignore"
-    targets = [lay.ops, lay.marker, lay.tasks, lib, gi] + [lib / n for n in LIB_FILES]
+    lib, gi = lay.lib, lay.root / ".gitignore"
+    check_task_path(lay)
+    targets = [lay.marker, gi] + [lib / n for n in LIB_FILES]
     links = [lay.rel(t) for t in targets if t.is_symlink()]
     if links:
         raise SystemExit(f"Refusing to write: {', '.join(links)} is a symbolic link. Nothing was written.")
+    rules = missing_ignore_rules(lay)
+    additions = [rule for rule in rules if not has_rule(gi, (rule,))]
+    if additions:
+        text = read_optional(gi)
+        if text and not text.endswith("\n"):
+            text += "\n"
+        gi.write_text(text + "\n".join(additions) + "\n")
+    conflicts = missing_ignore_rules(lay) if additions else rules
+    if conflicts:
+        raise SystemExit(f"Git ignore rules override {', '.join(conflicts)}. "
+                         "Check .gitignore files along the path and run init again.")
     lib.mkdir(parents=True, exist_ok=True)
     created = not lay.marker.exists()
     if created:
@@ -693,11 +849,7 @@ def cmd_init(lay: Layout) -> list:
         dst.write_text(new)
         dst.chmod(0o755)
         changed += 1
-    for rule, needed in ((lay.out_rule, not has_out_rule(lay)), (lay.env_rule, env_rule_needed(lay))):
-        if not needed:
-            continue
-        text = gi.read_text() if gi.exists() else ""
-        gi.write_text(text + ("" if not text or text.endswith("\n") else "\n") + rule + "\n")
+    for rule in additions:
         lines.append(f"  added '{rule}' to .gitignore")
     lines.append(f"Updated {changed} file(s)." + (f" Next: tasks.py lint --run-tests, then commit {lay.rel(lay.marker) + ' and ' if created else ''}{lay.rel(lib)}/."
                                                   if changed else ""))
@@ -738,14 +890,16 @@ def cmd_new(lay: Layout, slug: str, title: str = None, today: str = None, notes:
             raise SystemExit(f"{target} exists already. Nothing was written.")
         title = title or slug.replace("-", " ").capitalize()
         today = today or dt.date.today().isoformat()
+        task_files = [target / "TODO.md", target / "PLAN.md"]
+        check_task_path(lay, task_files)
         if not lay.lib.is_dir():
             print("\n".join(cmd_init(lay)))
         target.mkdir()
         try:
-            for name in ("TODO.md", "PLAN.md"):
-                text = (ASSETS / name).read_text()
+            for path in task_files:
+                text = (ASSETS / path.name).read_text()
                 text = text.replace("{{TITLE}}", title).replace("{{DATE}}", today)
-                (target / name).write_text(text)
+                path.write_text(text)
         except BaseException:
             shutil.rmtree(target, ignore_errors=True)
             raise
@@ -853,7 +1007,16 @@ def env_link_rows(lay: Layout):
         raise LinkEnvError(str(e))
     if main_ops is None:
         raise LinkEnvError(f"the main checkout {main['path']} has no {MARKER} marker")
-    src_dir = Path(main["path"]) / main_ops  # its own <ops-dir>, which may differ from this worktree's
+    source_layout = Layout(Path(main["path"]), main_ops)
+    # Each checkout has its own index. A leftover marker can sit inside a deinitialized submodule.
+    for side, layout in (("source", source_layout), ("destination", lay)):
+        try:
+            ignored = is_ignored(layout, layout.rel(layout.marker))
+        except SystemExit as e:
+            raise LinkEnvError(f"cannot check the {side} marker in {layout.root}: {e}") from e
+        if ignored:
+            raise LinkEnvError(f"Git ignores the {side} marker {layout.marker}")
+    src_dir = source_layout.ops
     sources, dests = env_entries(src_dir), env_entries(lay.ops)
     rows = []
     for name in sorted(set(sources) | set(dests)):
@@ -888,7 +1051,8 @@ def env_link_warning(name: str, source, problem, state: str):
 def is_tracked(lay: Layout, rel: str) -> bool:
     """True if git tracks rel. `git ls-files --error-unmatch` exits 1 for an untracked path; any other
     failure (a corrupt index, for example) stops tasks.py."""
-    proc = run_git(["ls-files", "--error-unmatch", "--", rel], cwd=lay.root, env={"LC_ALL": "C", "LANGUAGE": ""})
+    proc = run_git(["ls-files", "--error-unmatch", "--", f":(literal){rel}"], cwd=lay.root,
+                   env={"LC_ALL": "C", "LANGUAGE": ""})
     if proc.returncode in (0, 1):
         return proc.returncode == 0
     raise SystemExit(f"`git ls-files` failed for {rel}: {os.fsdecode(proc.stderr).strip() or 'no output'}. "
@@ -905,7 +1069,7 @@ def cmd_link_env(lay: Layout) -> tuple:
     try:
         found = env_link_rows(lay)
     except LinkEnvError as e:
-        raise SystemExit(f"tasks.py link-env cannot link here: {e}. Nothing was written.")
+        raise SystemExit(f"tasks.py link-env cannot link here: {str(e).rstrip('.')}. Nothing was written.")
     if found is None:
         raise SystemExit("This is the main checkout, which holds the env files. Run tasks.py link-env in a "
                          "linked worktree (one made by git worktree add). Nothing was written.")
@@ -935,7 +1099,7 @@ def cmd_link_env(lay: Layout) -> tuple:
         else:
             warnings.append(f"{rel}: {env_link_warning(name, source, problem, state)}")
     if not rows:
-        lines.append(f"The main checkout has no {src_dir.name}/.env* files.")
+        lines.append(f"The main checkout has no {src_dir}/.env* files.")
     return lines, warnings
 
 
@@ -1019,12 +1183,16 @@ def cmd_status_all(lay: Layout) -> list:
             continue
         try:
             check_worktree_folder(path, common)
-            ops = lay.ops_dir if same_path(path, lay.root) else find_ops_dir(Path(path))
         except ScanError:
             result.append((path, "the folder there is not that worktree (an empty mount point?)", None))
             continue
+        try:
+            ops = lay.ops_dir if same_path(path, lay.root) else find_ops_dir(Path(path))
+        except ScanError as e:
+            result.append((path, str(e), None))
+            continue
         except OSError as e:
-            result.append((path, f"not readable: {e.strerror}", None))
+            result.append((path, f"not readable: {e.filename}: {e.strerror}", None))
             continue
         if ops is None:
             result.append((path, f"{worktree_label(wt)}, no {MARKER} marker", None))
@@ -1627,6 +1795,7 @@ def run_tests(lay: Layout, tasks: list, rep: Report):
 
 def cmd_lint(lay: Layout, names: list, with_tests: bool) -> Report:
     rep = Report(lay.root)
+    check_task_path(lay)
     if not lay.tasks.is_dir():
         rep.error(lay.tasks, "missing; run tasks.py init")
         return rep
@@ -1658,15 +1827,20 @@ def cmd_lint(lay: Layout, names: list, with_tests: bool) -> Report:
     if lay.marker.stat().st_size:
         rep.warn(lay.marker, "must be empty: it is only a marker")
     gi = lay.root / ".gitignore"
-    if not has_out_rule(lay):
-        rep.warn(gi, f"add '{lay.out_rule}' so captured state stays out of git")
+    for rule in missing_ignore_rules(lay):
+        if has_rule(gi, (rule,)):
+            rep.error(gi, f"another ignore rule overrides '{rule}'. Check .gitignore files along the path")
+        else:
+            rep.warn(gi, f"add '{rule}' and check for overrides in nested .gitignore files")
     for f in env_files_not_ignored(lay):
         rep.error(f, f"not ignored by git: run tasks.py init to add '{lay.env_rule}' to .gitignore, "
                      "and `git rm --cached` the file if git tracks it")
-    if env_rule_needed(lay):
-        rep.warn(gi, f"add '{lay.env_rule}' so the connection settings and credentials stay out of git")
     if in_git(lay.root):
         require_git_version("lint")
+        for task in tasks:
+            out = task / "out"
+            if not is_ignored(lay, lay.rel(out) + "/", rules_only=True):
+                rep.error(out, "Git does not ignore this output folder. Check the ignore rules")
         try:
             found = env_link_rows(lay)
         except LinkEnvError as e:
@@ -1788,7 +1962,7 @@ class SelfTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as ctx:
             init_layout(self.root, "infra")  # the marker is in ops/
         self.assertIn("already in ops/.ops-tasks", str(ctx.exception))
-        for bad in ("", ".", "..", ".git", "a/b", "/abs"):
+        for bad in ("", ".", "..", ".git", "/abs", "a/../b", "a/.git/b"):
             with self.assertRaises(SystemExit):
                 init_layout(self.root, bad)
         self.lay.marker.unlink()
@@ -1801,6 +1975,73 @@ class SelfTests(unittest.TestCase):
         lay = init_layout(self.root, "infra")
         cmd_init(lay)
         self.assertEqual(find_layout(self.root).ops_dir, "infra")
+
+    def test_nested_init_from_a_subfolder(self):
+        if shutil.which("git") is None:
+            self.skipTest("git not installed")
+        top = self.root / "project"
+        sub = top / "custom" / "src"
+        sub.mkdir(parents=True)
+        self.git(top, "init", "-q")
+
+        def run(*args):
+            return subprocess.check_output([sys.executable, str(Path(__file__).resolve()), *args],
+                                           cwd=sub, text=True)
+
+        run("init", "--dir", "custom/ops/")
+        self.assertEqual((top / ".gitignore").read_text(), "/custom/ops/tasks/*/out/\n/custom/ops/.env*\n")
+        self.assertEqual(find_layout(top).ops_dir, "custom/ops")
+        self.assertIn("0 error(s), 0 warning(s)", run("lint"))
+        self.assertIn("custom/ops/tasks/01-demo", run("new", "demo"))
+        self.assertIn("01-demo", run("status"))
+        self.assertIn("Updated 0 file(s)", run("init"))
+        self.assertFalse((top / "ops").exists())
+
+    def test_existing_nested_marker_and_parent_ignore_rules(self):
+        if shutil.which("git") is None:
+            self.skipTest("git not installed")
+        top = self.root / "project"
+        parent = top / "custom"
+        (parent / "ops").mkdir(parents=True)
+        self.git(top, "init", "-q")
+        (parent / "ops" / MARKER).touch()
+        (parent / ".gitignore").write_text("/ops/tasks/*/out/\n/ops/.env*\n")
+        (parent / "ops" / ".env").touch()
+        cmd_init(init_layout(top))
+        self.assertFalse((top / ".gitignore").exists())
+        report = cmd_lint(find_layout(top), [], False)
+        self.assertEqual(report.errors + report.warnings, [])
+        self.assertEqual(cmd_new(find_layout(top), "demo").name, "01-demo")
+
+    def test_nested_init_stays_in_this_checkout(self):
+        self.lay.marker.unlink()
+        outside = self.root / "other"
+        outside.mkdir()
+        (outside / ".git").touch()
+        (outside / MARKER).touch()
+        (self.root / "alias").symlink_to(outside)
+        (self.root / "custom" / "existing").mkdir(parents=True)
+        self.assertIsNone(find_ops_dir(self.root))
+        for path, error in (("other/ops", "another Git checkout"), ("alias/ops", "symbolic link"),
+                            ("custom/existing", "may belong to the project"), ("custom/../ops", "Bad --dir"),
+                            ("custom/.git/ops", "Bad --dir"), ("/tmp/ops", "Bad --dir")):
+            with self.assertRaisesRegex(SystemExit, error):
+                init_layout(self.root, path)
+        self.assertFalse((outside / "ops").exists())
+
+    def test_nested_marker_priority_and_ambiguity(self):
+        for name in ("a/b/c", "d/e", "f/g"):
+            (self.root / name).mkdir(parents=True)
+            (self.root / name / MARKER).touch()
+        self.assertEqual(find_ops_dir(self.root), "ops")
+        self.lay.marker.unlink()
+        with self.assertRaisesRegex(SystemExit, "d/e, f/g"):
+            main(["--root", str(self.root), "init"])
+        self.assertFalse(self.lay.marker.exists())
+        (self.root / "d/e" / MARKER).unlink()
+        self.assertEqual(find_ops_dir(self.root), "f/g")
+        (self.root / "f/g" / MARKER).unlink()
+        self.assertEqual(find_ops_dir(self.root), "a/b/c")
 
     def test_status_counts_only_active_checkboxes(self):
         self.make_good_task()
@@ -2445,17 +2686,17 @@ class SelfTests(unittest.TestCase):
             self.fail(f"git {' '.join(args)}: {proc.stderr.strip()}")
         return proc.stdout.strip()
 
-    def make_clone(self) -> tuple:
+    def make_clone(self, ops_dir="ops") -> tuple:
         """A git repo next to self.root's ops/, with ops/ initialized and committed: (top, layout)."""
         if shutil.which("git") is None:
             self.skipTest("git not installed")
         top = (self.root / "clone").resolve()
         top.mkdir()
         self.git(top, "init", "-q", "-b", "main")
-        lay = Layout(top)
+        lay = Layout(top, ops_dir)
         lay.tasks.mkdir(parents=True)
         cmd_init(lay)
-        self.commit_task(top, "01-base")
+        self.commit_task(top, "01-base", ops_dir)
         return top, lay
 
     def commit_task(self, cwd, name, ops_dir="ops"):
@@ -2469,6 +2710,182 @@ class SelfTests(unittest.TestCase):
         path = self.root / name
         self.git(top, "worktree", "add", "-q", *args, str(path))
         return path.resolve()
+
+    def test_git_discovery_excludes_ignored_copies_and_rejects_shadowing(self):
+        top, lay = self.make_clone("src/team/ops")
+        wt = self.worktree(top, "linked", "-b", "linked")
+        with (top / ".gitignore").open("a") as f:
+            f.write("/build/\n")
+        copy = top / "build" / "ops"
+        shutil.copytree(lay.ops, copy)
+        (copy / ".env").touch()
+        self.assertEqual(find_ops_dir(top), lay.ops_dir)
+        self.assertEqual(cmd_new(find_layout(top), "one").name, "02-one")
+        self.assertEqual(cmd_new(find_layout(wt), "two").name, "03-two")
+        cmd_link_env(find_layout(wt))
+        self.assertFalse((wt / lay.ops_dir / ".env").is_symlink())
+        (top / "build").chmod(0)
+        try:
+            self.assertEqual(init_layout(top, lay.ops_dir).ops_dir, lay.ops_dir)
+        finally:
+            (top / "build").chmod(0o755)
+        (top / "build").rename(top / "local")
+        with self.assertRaisesRegex(ScanError, "local/ops hides a tracked marker in src/team/ops"):
+            find_ops_dir(top)
+        (top / "local").chmod(0)
+        try:
+            if not os.access(top / "local", os.R_OK):
+                with self.assertRaisesRegex(ScanError, "Cannot list"):
+                    find_ops_dir(top)
+        finally:
+            (top / "local").chmod(0o755)
+
+    def test_top_level_copy_cannot_replace_the_main_env_source(self):
+        top, lay = self.make_clone("custom/ops")
+        wt = self.worktree(top, "linked", "-b", "linked")
+        with (top / ".gitignore").open("a") as f:
+            f.write("/ops/\n")
+        copy = top / "ops"
+        shutil.copytree(lay.ops, copy)
+        (copy / ".env").touch()
+        with self.assertRaisesRegex(ScanError, "ops hides a tracked marker in custom/ops"):
+            find_ops_dir(top)
+        with self.assertRaisesRegex(SystemExit, "ops hides a tracked marker in custom/ops"):
+            cmd_link_env(find_layout(wt))
+        self.assertFalse((wt / "custom/ops/.env").is_symlink())
+
+    def test_missing_top_level_marker_cannot_redirect_tasks_or_env_to_an_example(self):
+        top, lay = self.make_clone()
+        wt = self.worktree(top, "linked", "-b", "linked")
+        linked = find_layout(wt)
+        example = top / "examples/ops"
+        example.mkdir(parents=True)
+        (example / MARKER).touch()
+        (example / ".env.other").touch()
+        saved = top / "saved"
+        lay.marker.rename(saved)
+        for state in ("absent", "symlink"):
+            if state == "symlink":
+                lay.marker.symlink_to(saved)
+            with self.assertRaisesRegex(SystemExit, "ops/.ops-tasks"):
+                main(["--root", str(top), "new", "probe"])
+            with self.assertRaisesRegex(SystemExit, "ops/.ops-tasks"):
+                cmd_link_env(linked)
+            self.assertFalse((example / "tasks").exists())
+            self.assertFalse(os.path.lexists(linked.ops / ".env.other"))
+
+        (top / "infra").mkdir()
+        (top / "infra" / MARKER).touch()
+        with self.assertRaisesRegex(ScanError, "ops/.ops-tasks"):
+            find_ops_dir(top)
+        lay.marker.unlink()
+        self.assertEqual(find_ops_dir(top), "infra")
+        lay.ops.rename(self.root / "elsewhere")
+        lay.ops.symlink_to(self.root / "elsewhere")
+        with self.assertRaisesRegex(ScanError, "ops/.ops-tasks"):
+            find_ops_dir(top)
+
+    def test_sparse_checkout_keeps_the_indexed_marker(self):
+        top, lay = self.make_clone("custom/ops")
+        wt = self.worktree(top, "sparse", "--detach")
+        self.git(wt, "sparse-checkout", "set", "--no-cone", "/.gitignore")
+        with self.assertRaisesRegex(ScanError, "custom/ops/.ops-tasks"):
+            init_layout(wt)
+        shutil.copytree(lay.ops, wt / "examples/ops")
+        with self.assertRaisesRegex(ScanError, "custom/ops/.ops-tasks"):
+            find_layout(wt)
+        self.assertIsNone(cmd_status_all(lay)[1][2])
+
+    def test_sparse_checkout_only_needs_markers_that_can_win_or_tie(self):
+        top, lay = self.make_clone("custom/ops")
+        for folder in ("vendor/example/ops", "other/ops"):
+            (top / folder).mkdir(parents=True)
+            (top / folder / MARKER).touch()
+        self.git(top, "add", "vendor", "other")
+        self.git(top, "commit", "-qm", "example markers")
+        wt = self.worktree(top, "sparse", "--detach")
+        self.git(wt, "sparse-checkout", "set", "--no-cone", "/custom/")
+        with self.assertRaisesRegex(ScanError, "other/ops/.ops-tasks"):
+            find_ops_dir(wt)
+        self.git(wt, "rm", "--cached", "--sparse", "other/ops/.ops-tasks")
+        self.assertEqual(find_ops_dir(wt), lay.ops_dir)
+
+    def test_new_refuses_ignored_task_files(self):
+        top, lay = self.make_clone("custom/ops")
+        ignore = top / ".gitignore"
+        original = ignore.read_text()
+        for rule, name in (("/custom/", "TODO.md"), ("PLAN.md", "PLAN.md")):
+            ignore.write_text(original + rule + "\n")
+            with self.assertRaisesRegex(SystemExit, f"Git ignores custom/ops/tasks/02-probe/{name}"):
+                cmd_new(lay, "probe")
+            self.assertFalse((lay.tasks / "02-probe").exists())
+
+    def test_init_rejects_ignored_markers_and_submodules(self):
+        top, lay = self.make_clone()
+        self.git(top, "rm", "-q", lay.rel(lay.marker))
+        with (top / ".gitignore").open("a") as f:
+            f.write("/build/\n")
+        with self.assertRaisesRegex(SystemExit, "Git ignores"):
+            cmd_init(init_layout(top, "build/ops"))
+        self.assertFalse((top / "build").exists())
+        head = self.git(top, "rev-parse", "HEAD")
+        self.git(top, "update-index", "--add", "--cacheinfo", f"160000,{head},custom")
+        (top / "custom").mkdir()
+        with self.assertRaisesRegex(SystemExit, "submodule"):
+            cmd_init(init_layout(top, "custom/ops"))
+        self.assertFalse((top / "custom/ops").exists())
+
+    def test_nested_task_paths_refuse_live_links(self):
+        top, lay = self.make_clone("custom/ops")
+        wt = self.worktree(top, "linked", "-b", "linked")
+        for folder in (lay.lib, lay.tasks, wt / "custom"):
+            moved = self.root / "outside"
+            folder.rename(moved)
+            folder.symlink_to(moved)
+            with self.assertRaisesRegex(SystemExit, "symbolic link"):
+                cmd_new(lay, "blocked")
+            self.assertFalse((lay.tasks / "02-blocked").exists())
+            folder.unlink()
+            moved.rename(folder)
+
+    def test_nested_ignore_overrides_and_literal_paths(self):
+        top, lay = self.make_clone(":foo/ops")
+        ignore = top / ".gitignore"
+        ignore.write_text("/foo/ops/.env*\n")
+        (lay.ops / ".env").touch()
+        self.assertEqual(env_files_not_ignored(lay), [lay.ops / ".env"])
+        cmd_init(lay)
+        self.assertEqual(env_files_not_ignored(lay), [])
+        (top / ":foo/.gitignore").write_text("/ops/tasks/*/out/\n!/ops/tasks/*/out/\n!/ops/.env*\n")
+        original = ignore.read_text()
+        for _ in range(2):
+            with self.assertRaisesRegex(SystemExit, "override"):
+                cmd_init(lay)
+            self.assertEqual(ignore.read_text(), original)
+        errors = "\n".join(cmd_lint(lay, [], False).errors)
+        self.assertIn(":foo/ops/tasks/01-base/out", errors)
+        self.assertIn(":foo/ops/.env: not ignored", errors)
+
+    def test_nested_tasks_in_worktrees_and_branches(self):
+        top, lay = self.make_clone("custom/ops")
+        self.git(top, "switch", "-qc", "other")
+        self.commit_task(top, "08-committed", lay.ops_dir)
+        self.git(top, "switch", "-q", "main")
+        wt = self.worktree(top, "linked", "-b", "linked")
+        linked = find_layout(wt)
+        (lay.ops / ".env").touch()
+        cmd_link_env(linked)
+        self.assertTrue((linked.ops / ".env").samefile(lay.ops / ".env"))
+        self.assertEqual(cmd_new(linked, "pending").name, "09-pending")
+        self.assertEqual(cmd_new(lay, "next").name, "10-next")
+        with self.assertRaisesRegex(SystemExit, "pending.*exists already"):
+            cmd_new(lay, "pending")
+        rows = {path: tasks for path, _, tasks in cmd_status_all(lay)}
+        self.assertEqual([row[0] for row in rows[str(wt)]], ["01-base", "09-pending"])
+        (wt / "custom").rename(wt / "moved")
+        (wt / "custom").symlink_to(wt / "missing")
+        with self.assertRaisesRegex(SystemExit, "Incomplete scan.*linked/custom"):
+            cmd_new(lay, "blocked")
 
     def test_new_numbers_after_tasks_in_worktrees_and_branches(self):
         top, lay = self.make_clone()
@@ -2815,6 +3232,27 @@ class SelfTests(unittest.TestCase):
             cmd_link_env(Layout(wt_bare))
         self.assertIn("is bare", str(ctx.exception))
 
+    def test_link_env_refuses_a_submodule_on_either_side(self):
+        top, _ = self.make_clone("custom/ops")
+        wt = self.worktree(top, "linked", "-b", "linked")
+        head = self.git(top, "rev-parse", "HEAD")
+        for side, checkout in (("destination", wt), ("source", top)):
+            # A deinitialized submodule has an index entry but no .git in its folder.
+            self.git(checkout, "rm", "-qr", "custom")
+            self.git(checkout, "update-index", "--add", "--cacheinfo", f"160000,{head},custom")
+            (checkout / "custom").mkdir()
+            (checkout / "custom" / MARKER).touch()
+            (checkout / ".gitignore").write_text("/custom/.env*\n")
+            src = find_layout(top)
+            dest = find_layout(wt)
+            (src.ops / ".env").touch()
+            with self.assertRaisesRegex(SystemExit, f"{side} marker.*submodule"):
+                cmd_link_env(dest)
+            self.assertFalse(os.path.lexists(dest.ops / ".env"))
+            (src.ops / ".env").unlink()
+            (checkout / "custom" / MARKER).unlink()
+            self.git(checkout, "restore", "--source=HEAD", "--staged", "--worktree", "custom", ".gitignore")
+
     def test_link_env_stops_when_a_git_check_fails(self):
         top, lay = self.make_clone()
         (top / "ops" / ".env").write_text("A=1\n")
@@ -2824,19 +3262,23 @@ class SelfTests(unittest.TestCase):
         index.write_bytes(b"not an index")
         with self.assertRaises(SystemExit) as ctx:
             cmd_link_env(Layout(wt))
-        self.assertIn("`git ls-files` failed for ops/.env", str(ctx.exception))
+        self.assertIn("destination marker", str(ctx.exception))
+        self.assertIn("`git check-ignore` failed for ops/.ops-tasks", str(ctx.exception))
         index.write_bytes(saved)
         real_git = shutil.which("git")
         bin_dir = self.root / "failing-git-bin"
         bin_dir.mkdir()
-        (bin_dir / "git").write_text(f'#!/bin/sh\n[ "$3" = check-ignore ] && {{ echo "fatal: broken" >&2; exit 128; }}\n'
-                                     f'exec "{real_git}" "$@"\n')
-        (bin_dir / "git").chmod(0o755)
         os.environ["PATH"] = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
-        with self.assertRaises(SystemExit) as ctx:
-            cmd_link_env(Layout(wt))
-        self.assertIn("`git check-ignore` failed for ops/.env: fatal: broken", str(ctx.exception))
-        self.assertFalse(os.path.lexists(wt / "ops" / ".env"))
+        for command, option in (("ls-files", "--error-unmatch"), ("check-ignore", "-q")):
+            fake = bin_dir / "git"
+            fake.write_text(f'#!/bin/sh\nif [ "$3" = {command} ] && [ "$4" = {option} ]; then\n'
+                            '  case "$*" in *ops/.env) echo "fatal: broken" >&2; exit 128;; esac\n'
+                            f'fi\nexec "{real_git}" "$@"\n')
+            fake.chmod(0o755)
+            with self.assertRaises(SystemExit) as ctx:
+                cmd_link_env(Layout(wt))
+            self.assertIn(f"`git {command}` failed for ops/.env: fatal: broken", str(ctx.exception))
+            self.assertFalse(os.path.lexists(wt / "ops" / ".env"))
 
     def test_helper_tests_read_the_fake_env_file_not_the_linked_one(self):
         top, lay = self.make_clone()
@@ -3033,8 +3475,8 @@ def main(argv=None) -> int:
     p.add_argument("--root", type=Path, help="repo root (default: the git top-level folder)")
     sub = p.add_subparsers(dest="cmd", required=True)
     i = sub.add_parser("init", help="install or update <ops-dir>/tasks/lib/ from the skill (overwrites it)")
-    i.add_argument("--dir", help="folder in the repo root for the marker, tasks/ and .env* "
-                                 "(default: the folder with the marker, else ops)")
+    i.add_argument("--dir", metavar="PATH", help="path from the repo root, such as custom/ops "
+                   "(default: the folder with the marker, else ops)")
     n = sub.add_parser("new", help="create the next <ops-dir>/tasks/NN-SLUG")
     n.add_argument("slug")
     n.add_argument("--title")
@@ -3051,7 +3493,12 @@ def main(argv=None) -> int:
         raise SystemExit(f"{cwd} is not in a git repository. Run tasks.py inside one, or pass --root. "
                          "Nothing was written.")
     root = root.resolve()
-    lay = init_layout(root, a.dir) if a.cmd == "init" else find_layout(root)
+    try:
+        lay = init_layout(root, a.dir) if a.cmd == "init" else find_layout(root)
+    except ScanError as e:
+        raise SystemExit(str(e))
+    except OSError as e:
+        raise SystemExit(f"Cannot locate {MARKER}: {e.filename}: {e.strerror}.")
 
     if a.cmd == "init":
         print("\n".join(cmd_init(lay)))
